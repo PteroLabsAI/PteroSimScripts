@@ -25,9 +25,10 @@ PX4 runtime copies, detection timestamps and logs stay alongside the recording.
 By default standard_vtol hovers between two x500; each rises, sinks and slowly turns in its lane.
 standard_vtol stays in multicopter mode, so its wing is in the shot next to the quads.
 Put tomsmail-pterosim.pt next to this script, or pass its path with --weights.
-These weights adapt FRAID Labs' TomSmail/drone-yolo-v1 (CC BY 4.0) to 12 PteroSim aircraft.
-Without the local checkpoint or --weights, the script downloads the original model, which
-predicts only quadcopter and fixed-wing. https://huggingface.co/TomSmail/drone-yolo-v1
+To run the 14-class PteroSim model from Hugging Face, pass its commit hash with --hf-revision.
+The aircraft detection training pipeline lives at https://github.com/PteroLabsAI/pterosim-aircraft-detection.
+With no local checkpoint or revision, the demo downloads FRAID Labs' original two-class model
+from https://huggingface.co/TomSmail/drone-yolo-v1.
 Flight follows XTDrone's streamed Offboard setpoints, using pymavlink without ROS.
 """
 
@@ -576,13 +577,15 @@ def parser() -> argparse.ArgumentParser:
         choices=VEHICLES,
         help="Hover-capable aircraft to fly, in left-to-right lane order",
     )
-    ap.add_argument(
+    checkpoint = ap.add_mutually_exclusive_group()
+    checkpoint.add_argument(
         "--weights", type=Path, help="Model checkpoint (defaults to tomsmail-pterosim.pt beside the script)"
     )
+    checkpoint.add_argument("--hf-revision", help="Revision of PteroLabsAI/pterosim-aircraft-yolo on Hugging Face")
     ap.add_argument("--device", default="cpu", help="cpu or CUDA device index, e.g. 0")
     ap.add_argument("--inference-threads", type=int, default=4, help="CPU inference threads; leave capacity for PX4")
-    ap.add_argument("--conf", type=float, help="Confidence threshold (0.35 for tomsmail-pterosim.pt, otherwise 0.25)")
-    ap.add_argument("--imgsz", type=int, help="YOLO image size (640 for tomsmail-pterosim.pt, otherwise 960)")
+    ap.add_argument("--conf", type=float, help="Confidence threshold (0.35 for PteroSim weights, otherwise 0.25)")
+    ap.add_argument("--imgsz", type=int, help="YOLO image size (640 for PteroSim weights, otherwise 960)")
     ap.add_argument("--width", type=int, default=1280)
     ap.add_argument("--height", type=int, default=720)
     ap.add_argument("--fps", type=float, default=20.0)
@@ -596,16 +599,27 @@ def parser() -> argparse.ArgumentParser:
     return ap
 
 
+def download_weights(revision: str | None) -> Path:
+    from huggingface_hub import hf_hub_download
+
+    if revision:
+        return Path(hf_hub_download("PteroLabsAI/pterosim-aircraft-yolo", "pterosim-aircraft-yolo.pt", revision=revision))
+    print("Using the original TomSmail model. Pass --hf-revision or --weights for PteroSim-trained weights.")
+    return Path(hf_hub_download("TomSmail/drone-yolo-v1", "best.pt"))
+
+
 def main() -> None:
     """Prepare the detector, spawn the scene, fly, record, land, and clean up."""
     cli = parser()
     args = cli.parse_args()
     weights = args.weights
-    if weights is None and PTEROSIM_WEIGHTS.is_file():
+    if weights is None and args.hf_revision is None and PTEROSIM_WEIGHTS.is_file():
         weights = PTEROSIM_WEIGHTS
     if weights is not None and not weights.is_file():
         cli.error(f"weights file not found: {weights}")
-    tuned = weights is not None and weights.name == PTEROSIM_WEIGHTS.name
+    tuned = args.hf_revision is not None or (
+        weights is not None and weights.name in (PTEROSIM_WEIGHTS.name, "pterosim-aircraft-yolo.pt")
+    )
     if args.conf is None:
         args.conf = 0.35 if tuned else 0.25
     if args.imgsz is None:
@@ -632,12 +646,7 @@ def main() -> None:
 
     torch.set_num_threads(args.inference_threads)
     if weights is None:
-        from huggingface_hub import hf_hub_download
-
-        print(
-            "Using the original TomSmail model. Place tomsmail-pterosim.pt next to this script for the 12-class model."
-        )
-        weights = Path(hf_hub_download("TomSmail/drone-yolo-v1", "best.pt"))
+        weights = download_weights(args.hf_revision)
     model = YOLO(str(weights))
     # Warm up here: the first inference loads the device for seconds, which would hold the video's first frame.
     blank = np.zeros((args.height, args.width, 3), np.uint8)
