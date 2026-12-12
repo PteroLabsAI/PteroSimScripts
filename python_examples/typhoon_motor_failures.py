@@ -45,6 +45,7 @@ FAILURE_COUNTS = (1, 2, 3, 4, 5)
 PHYSICS_HZ = 250
 SAMPLE_PERIOD_S = 0.02
 BOOT_TIMEOUT_S = 60
+HOVER_ATTEMPTS = 2
 CLOCK_STALL_TIMEOUT_S = 15
 ACK_TIMEOUT_S = 1
 COMMAND_PROGRESS_S = 0.5
@@ -71,6 +72,10 @@ RPM_OFF_FRACTION = 0.1  # Relative to each rotor's measured hover RPM.
 CM_PER_M = 100
 TEMP_AIRFRAME_ID = 22100  # Starting ID for the temporary ROMFS, advanced past existing profiles.
 MAX_SPEED = 100
+
+
+class HoverTimeout(TimeoutError):
+    """SITL timed out before the first failure could be injected."""
 
 
 @dataclass(frozen=True)
@@ -320,7 +325,7 @@ def wait_for_hover(
         else:
             stable_since = None
         time.sleep(SAMPLE_PERIOD_S / status.time_scale)
-    raise TimeoutError("Typhoon did not reach a stable hover")
+    raise HoverTimeout("Typhoon did not reach a stable hover")
 
 
 def start_offboard(sim: PteroSim, baseline: AircraftStatus, control: FlightControl) -> PositionNedYaw:
@@ -347,7 +352,7 @@ def start_offboard(sim: PteroSim, baseline: AircraftStatus, control: FlightContr
             control.offboard.start()
             requested = True
         time.sleep(SAMPLE_PERIOD_S / status.time_scale)
-    raise TimeoutError("PX4 did not enter Offboard while holding the baseline hover")
+    raise HoverTimeout("PX4 did not enter Offboard while holding the baseline hover")
 
 
 def inject(args: argparse.Namespace, control: FlightControl, case: Case, motors: tuple[int, ...]) -> None:
@@ -640,6 +645,47 @@ def measure(
     )
 
 
+def fly_case(
+    sim: PteroSim,
+    args: argparse.Namespace,
+    case: Case,
+    aircraft: AircraftStatus,
+    root: Path,
+    airframe_id: int,
+    log_dir: Path,
+    index: int,
+    check_mask: bool,
+) -> Result:
+    """Fly one case, retrying a hover timeout with a clean PX4 and simulator state."""
+    for attempt in range(1, HOVER_ATTEMPTS + 1):
+        log = log_dir / f"{index:04d}-{case.mode}-{attempt}.log"
+        try:
+            sim.start()
+            with (
+                sitl(args, root, airframe_id, log) as process,
+                mavsdk_flight(args.instance) as control,
+                ThreadPoolExecutor(max_workers=1) as worker,
+            ):
+                if check_mask:
+                    help_text = px4_command(args, args.instance, "failure", "help")
+                    if "instance bitmask" not in help_text:
+                        raise RuntimeError("Simultaneous failures need PX4 failure's atomic -m mask")
+                hover_thrust = float(control.param.get_param_float("MPC_THR_HOVER"))
+                if not 0 < hover_thrust <= 1:
+                    raise ValueError(f"Invalid PX4 MPC_THR_HOVER: {hover_thrust}")
+                return measure(sim, args, case, aircraft, process, control, hover_thrust, worker)
+        except HoverTimeout as error:
+            if attempt == HOVER_ATTEMPTS:
+                raise RuntimeError(f"{case} failed ({log}): {error}") from error
+            print(f"Retrying baseline hover for {case} ({log}): {error}", flush=True)
+        except Exception as error:
+            raise RuntimeError(f"{case} failed ({log}): {error}") from error
+        finally:
+            if sim.status().is_running:
+                sim.stop()
+    raise AssertionError("No flight attempts configured")
+
+
 def run(args: argparse.Namespace, plan: list[Case]) -> None:
     """Reset PteroSim and PX4 between flights, and write each result as it finishes."""
     # Keep --list usable without the simulator SDK.
@@ -665,46 +711,25 @@ def run(args: argparse.Namespace, plan: list[Case]) -> None:
         ):
             raise RuntimeError("Open an idle PteroSim session with exactly one typhoon_h480 set to PX4")
         airframe_id = prepare_romfs(args, Path(temp), aircraft.link_port)
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        log_dir = args.output.with_suffix(".logs")
-        with args.output.open("x", encoding="utf-8") as output:
+        with ExitStack() as cleanup:
+            cleanup.callback(sim.set_physics_frequency, initial.physics_frequency_hz)
+            cleanup.callback(sim.set_time_scale, initial.time_scale)
+            sim.set_physics_frequency(PHYSICS_HZ)
+            sim.set_time_scale(args.speed)
+            if not math.isclose(sim.status().time_scale, args.speed, rel_tol=1e-5):
+                raise RuntimeError("PteroSim did not apply the requested speed (time scale requires Pro)")
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            log_dir = args.output.with_suffix(".logs")
+            output = cleanup.enter_context(args.output.open("x", encoding="utf-8"))
             log_dir.mkdir(exist_ok=True)
-            try:
-                sim.set_physics_frequency(PHYSICS_HZ)
-                sim.set_time_scale(args.speed)
-                if not math.isclose(sim.status().time_scale, args.speed, rel_tol=1e-5):
-                    raise RuntimeError("PteroSim did not apply the requested speed (time scale requires Pro)")
-                results = []
-                check_mask = any(case.mode == "simultaneous" and len(case.motors) > 1 for case in plan)
-                for index, case in enumerate(plan, 1):
-                    log = log_dir / f"{index:04d}-{case.mode}.log"
-                    print(f"[{index}/{len(plan)}] {case.mode} {case.motors}", flush=True)
-                    try:
-                        sim.start()
-                        with (
-                            sitl(args, Path(temp), airframe_id, log) as process,
-                            mavsdk_flight(args.instance) as control,
-                            ThreadPoolExecutor(max_workers=1) as worker,
-                        ):
-                            if check_mask:
-                                help_text = px4_command(args, args.instance, "failure", "help")
-                                if "instance bitmask" not in help_text:
-                                    raise RuntimeError("Simultaneous failures need PX4 failure's atomic -m mask")
-                                check_mask = False
-                            hover_thrust = float(control.param.get_param_float("MPC_THR_HOVER"))
-                            if not 0 < hover_thrust <= 1:
-                                raise ValueError(f"Invalid PX4 MPC_THR_HOVER: {hover_thrust}")
-                            result = measure(sim, args, case, aircraft, process, control, hover_thrust, worker)
-                    except Exception as error:
-                        raise RuntimeError(f"{case} failed ({log}): {error}") from error
-                    finally:
-                        if sim.status().is_running:
-                            sim.stop()
-                    results.append(result)
-                    print(json.dumps(asdict(result)), file=output, flush=True)
-            finally:
-                sim.set_time_scale(initial.time_scale)
-                sim.set_physics_frequency(initial.physics_frequency_hz)
+            results = []
+            check_mask = any(case.mode == "simultaneous" and len(case.motors) > 1 for case in plan)
+            for index, case in enumerate(plan, 1):
+                print(f"[{index}/{len(plan)}] {case.mode} {case.motors}", flush=True)
+                result = fly_case(sim, args, case, aircraft, Path(temp), airframe_id, log_dir, index, check_mask)
+                check_mask = False
+                results.append(result)
+                print(json.dumps(asdict(result)), file=output, flush=True)
     for mode, count in dict.fromkeys((result.mode, len(result.motors)) for result in results):
         group = [result for result in results if result.mode == mode and len(result.motors) == count]
         print(f"Most severe: {mode}, {count} motor(s)")
