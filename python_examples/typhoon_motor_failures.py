@@ -1,4 +1,13 @@
-"""Sweep simulated motor failures on one PX4 Typhoon H480 in PteroSim."""
+"""Sweep simulated motor failures on a Typhoon H480 in PteroSim.
+
+Use a PX4 SITL build with the motor and ESC failure modes documented in PX4
+main at ec200c010b. In that build, motor WRONG stops the output without
+announcing a failed motor to the allocator. Motor OFF announces a single
+failure; CA_FAILURE_MODE=1 then stops the failed rotor and its opposite.
+Simultaneous groups require the PX4 failure command's atomic instance mask.
+The script records the physics steps bracketing each command and its ACK.
+PX4 commands are asynchronous, so those windows can vary between runs.
+"""
 
 from __future__ import annotations
 
@@ -6,6 +15,7 @@ import argparse
 import errno
 import itertools
 import json
+import lzma
 import math
 import os
 import shutil
@@ -23,34 +33,37 @@ if TYPE_CHECKING:
     from mavsdk.plugins.action import Action
     from mavsdk.plugins.failure import Failure
     from mavsdk.plugins.offboard import Offboard, PositionNedYaw
+    from mavsdk.plugins.param import Param
     from mavsdk.plugins.telemetry import Telemetry
     from pterosim import PteroSim
     from pterosim.types import AircraftStatus
 
 MOTORS = (1, 2, 3, 4, 5, 6)
 FAILURE_COUNTS = (1, 2, 3, 4, 5)
-OPPOSITE = dict(zip(MOTORS, (2, 1, 4, 3, 6, 5), strict=True))
 PHYSICS_HZ = 250
-POLL_S = 0.02
+SAMPLE_PERIOD_S = 0.02
 BOOT_TIMEOUT_S = 60
+CLOCK_STALL_TIMEOUT_S = 15
 HOVER_HEIGHT_M = 10
 HOVER_TOLERANCE_M = 1
 HOVER_SETTLE_S = 2
 BASELINE_MAX_HEIGHT_M = 15
 SETTLE_CLEARANCE_M = 2
+# Operational thresholds for this experiment's stable-hover classification.
 MAX_SETTLED_TILT_DEG = 12
 MAX_SETTLED_HORIZONTAL_MPS = 0.8
 MAX_SETTLED_VERTICAL_MPS = 0.4
 OFFBOARD_WARMUP_S = 1.25
 ALTITUDE_RECOVERY_AT = 4
+# Demo recovery gains in normalized thrust per meter and per meter/second.
 ALTITUDE_GAIN = 0.12
 DESCENT_GAIN = 0.18
 OFFBOARD_PORT = 14540
 LAST_STANDARD_OFFBOARD_INSTANCE = 9
 GROUND_THRESHOLD_M = 0.35
-RPM_OFF_FRACTION = 0.1
+RPM_OFF_FRACTION = 0.1  # Relative to each rotor's measured hover RPM.
 CM_PER_M = 100
-AIRFRAME_ID = 22100
+TEMP_AIRFRAME_ID = 22100  # Starting ID for the temporary ROMFS, advanced past existing profiles.
 MAX_SPEED = 100
 
 
@@ -76,6 +89,7 @@ class Result:
     motors: tuple[int, ...]
     applied: tuple[int, ...]
     command_times_s: tuple[float, ...]
+    command_step_windows: tuple[tuple[int, int], ...]
     observed_stopped: tuple[int, ...]
     stop_confirmed: bool
     outcome: str
@@ -112,17 +126,19 @@ class FlightControl:
     offboard: Offboard
     telemetry: Telemetry
     failure: Failure
+    param: Param
 
 
 @contextmanager
 def mavsdk_flight(instance: int) -> Iterator[FlightControl]:
     """Connect locally to the PX4 instance's standard offboard UDP port."""
     # Keep the offline case planner usable without MAVSDK.
-    from mavsdk import ComponentType, Configuration, ConnectionResult, Mavsdk  # noqa: PLC0415
-    from mavsdk.plugins.action import Action  # noqa: PLC0415
-    from mavsdk.plugins.failure import Failure  # noqa: PLC0415
-    from mavsdk.plugins.offboard import Offboard  # noqa: PLC0415
-    from mavsdk.plugins.telemetry import Telemetry  # noqa: PLC0415
+    from mavsdk import ComponentType, Configuration, ConnectionResult, Mavsdk
+    from mavsdk.plugins.action import Action
+    from mavsdk.plugins.failure import Failure
+    from mavsdk.plugins.offboard import Offboard
+    from mavsdk.plugins.param import Param
+    from mavsdk.plugins.telemetry import Telemetry
 
     port = OFFBOARD_PORT + min(instance, LAST_STANDARD_OFFBOARD_INSTANCE)
     with ExitStack() as cleanup:
@@ -137,8 +153,8 @@ def mavsdk_flight(instance: int) -> Iterator[FlightControl]:
         cleanup.callback(system.destroy)
         if system.get_system_id() != instance + 1:
             raise RuntimeError(f"Unexpected MAVLink system {system.get_system_id()} on UDP {port}")
-        control = FlightControl(Action(system), Offboard(system), Telemetry(system), Failure(system))
-        for plugin in (control.action, control.offboard, control.telemetry, control.failure):
+        control = FlightControl(Action(system), Offboard(system), Telemetry(system), Failure(system), Param(system))
+        for plugin in (control.action, control.offboard, control.telemetry, control.failure, control.param):
             cleanup.callback(plugin.destroy)
         yield control
 
@@ -150,7 +166,7 @@ def cases(mode: str, min_failed: int, max_failed: int) -> Iterator[Case]:
             yield from (Case("simultaneous", motors) for motors in itertools.combinations(MOTORS, count))
         if mode in ("both", "sequential"):
             yield from (Case("sequential", motors) for motors in itertools.permutations(MOTORS, count))
-        if count == 1 and mode in ("both", "detected"):
+        if count == 1 and mode == "detected":
             yield from (Case("detected", (motor,)) for motor in MOTORS)
 
 
@@ -174,12 +190,33 @@ def px4_command(args: argparse.Namespace, instance: int, module: str, *command: 
     return output
 
 
+def check_motor_failure_support(build: Path) -> None:
+    """Reject PX4 builds predating the allocator's distinct motor and ESC failure paths."""
+    metadata = build / "etc" / "extras" / "parameters.json.xz"
+    if metadata.is_file():
+        with lzma.open(metadata, "rt", encoding="utf-8") as compressed:
+            parameters = json.load(compressed)["parameters"]
+        if any(
+            param["name"] == "CA_FAILURE_MODE"
+            and any(
+                value["value"] == 1 and "stop its opposite" in value["description"].lower()
+                for value in param.get("values", [])
+            )
+            for param in parameters
+        ):
+            return
+    raise ValueError(
+        "Use a PX4 SITL build with the motor/ESC failure split and "
+        "CA_FAILURE_MODE=1 (PX4 main at ec200c010b or a compatible build)."
+    )
+
+
 def prepare_romfs(args: argparse.Namespace, root: Path, link_port: int) -> int:
     """Stage the Typhoon airframe and the demo-only defaults in a temporary ROMFS."""
     etc = root / "etc"
     shutil.copytree(args.px4_build / "etc", etc)
     profiles = etc / "init.d-posix" / "airframes"
-    airframe_id = AIRFRAME_ID
+    airframe_id = TEMP_AIRFRAME_ID
     while any(profiles.glob(f"{airframe_id}_*")):
         airframe_id += 1
     airframe = args.airframe.read_text(encoding="utf-8")
@@ -206,7 +243,7 @@ def prepare_romfs(args: argparse.Namespace, root: Path, link_port: int) -> int:
 
 
 @contextmanager
-def sitl(args: argparse.Namespace, root: Path, airframe_id: int, logfile: Path) -> Iterator[subprocess.Popen]:
+def sitl(args: argparse.Namespace, root: Path, airframe_id: int, logfile: Path) -> Iterator[subprocess.Popen[bytes]]:
     """Start a fresh PX4 process with no parameter or estimator state from earlier cases."""
     with tempfile.TemporaryDirectory(dir=root) as work, logfile.open("wb") as log:
         env = {
@@ -245,7 +282,7 @@ def sample(sim: PteroSim, instance_id: int) -> tuple[float, AircraftStatus]:
 
 
 def wait_for_hover(
-    sim: PteroSim, aircraft: AircraftStatus, process: subprocess.Popen, control: FlightControl
+    sim: PteroSim, aircraft: AircraftStatus, process: subprocess.Popen[bytes], control: FlightControl
 ) -> AircraftStatus:
     """Wait for a stable, powered hover before injecting any failures."""
     start_wall = time.monotonic()
@@ -275,14 +312,14 @@ def wait_for_hover(
                 return status
         else:
             stable_since = None
-        time.sleep(POLL_S)
+        time.sleep(SAMPLE_PERIOD_S / status.time_scale)
     raise TimeoutError("Typhoon did not reach a stable hover")
 
 
 def start_offboard(sim: PteroSim, baseline: AircraftStatus, control: FlightControl) -> PositionNedYaw:
     """Stream the hover setpoint before requesting PX4 Offboard mode."""
-    from mavsdk.plugins.offboard import PositionNedYaw  # noqa: PLC0415
-    from mavsdk.plugins.telemetry import FlightMode  # noqa: PLC0415
+    from mavsdk.plugins.offboard import PositionNedYaw
+    from mavsdk.plugins.telemetry import FlightMode
 
     position = control.telemetry.position_velocity_ned().position
     yaw = control.telemetry.attitude_euler().yaw_deg
@@ -302,15 +339,16 @@ def start_offboard(sim: PteroSim, baseline: AircraftStatus, control: FlightContr
         if not requested and now - start >= OFFBOARD_WARMUP_S:
             control.offboard.start()
             requested = True
-        time.sleep(POLL_S)
+        time.sleep(SAMPLE_PERIOD_S / status.time_scale)
     raise TimeoutError("PX4 did not enter Offboard while holding the baseline hover")
 
 
 def inject(args: argparse.Namespace, control: FlightControl, case: Case, motors: tuple[int, ...]) -> None:
     """Stop one motor via MAVSDK or atomically stop multiple motors via the PX4 mask."""
     if len(motors) == 1:
-        from mavsdk.plugins.failure import FailureType, FailureUnit  # noqa: PLC0415
+        from mavsdk.plugins.failure import FailureType, FailureUnit
 
+        # In the supported PX4 build, OFF announces the failure; WRONG cuts the exact outputs.
         kind = FailureType.OFF if case.mode == "detected" else FailureType.WRONG
         control.failure.inject(FailureUnit.SYSTEM_MOTOR, kind, motors[0])
     else:
@@ -326,7 +364,7 @@ def recover(
         control.offboard.set_position_ned(target)
         return None
 
-    from mavsdk.plugins.offboard import Attitude  # noqa: PLC0415
+    from mavsdk.plugins.offboard import Attitude
 
     estimate = control.telemetry.position_velocity_ned()
     down = estimate.position.down_m
@@ -354,38 +392,45 @@ def measure(
     args: argparse.Namespace,
     case: Case,
     aircraft: AircraftStatus,
-    process: subprocess.Popen,
+    process: subprocess.Popen[bytes],
     control: FlightControl,
     hover_thrust: float,
 ) -> Result:
-    """Inject on the physics clock and measure the flight until touchdown or the observation deadline."""
-    from mavsdk.plugins.telemetry import FlightMode  # noqa: PLC0415
+    """Choose failure deadlines in physics time and report the observed command step windows."""
+    from mavsdk.plugins.telemetry import FlightMode
 
     baseline = wait_for_hover(sim, aircraft, process, control)
     target = start_offboard(sim, baseline, control)
     injections = iter(case.injections())
     first = next(injections)
-    start, _ = sample(sim, aircraft.instance_id)
+    start, before = sample(sim, aircraft.instance_id)
     wall_start = time.monotonic()
     inject(args, control, case, first)
+    _, after = sample(sim, aircraft.instance_id)
     pending = next(injections, None)
     last_injection = start
     command_times = [0.0]
+    command_steps = [(before.step_count, after.step_count)]
     applied = list(first)
     expected = set(first)
-    if case.mode == "detected":
-        expected.add(OPPOSITE[first[0]])
-    observed = set()
+    observed: set[int] = set()
     loss = tilt = drift = 0.0
-    peak_thrust = None
+    peak_thrust: float | None = None
     offboard_lost = False
     settled_since = None
     altitude_held_since = None
-    timeout = args.observe + args.settle_timeout * (len(case.motors) - 1) + BOOT_TIMEOUT_S
-    while time.monotonic() - wall_start < timeout:
+    last_step = before.step_count
+    last_progress = wall_start
+    while True:
         if process.poll() is not None:
             raise RuntimeError(f"PX4 exited with code {process.returncode}")
         now, status = sample(sim, aircraft.instance_id)
+        wall_now = time.monotonic()
+        if status.step_count != last_step:
+            last_step = status.step_count
+            last_progress = wall_now
+        elif wall_now - last_progress >= CLOCK_STALL_TIMEOUT_S:
+            raise TimeoutError(f"Simulation clock stopped at step {last_step} in {case}")
         height = (status.z - aircraft.z) / CM_PER_M
         loss = max(loss, (baseline.z - status.z) / CM_PER_M)
         drift = max(drift, math.hypot(baseline.x - status.x, baseline.y - status.y) / CM_PER_M)
@@ -399,12 +444,12 @@ def measure(
         if height <= GROUND_THRESHOLD_M:
             outcome = "ground"
             break
-        observed.update(
+        stopped = {
             motor
-            for motor in expected
-            if len(status.rpm) == len(MOTORS)
-            and abs(status.rpm[motor - 1]) <= RPM_OFF_FRACTION * abs(baseline.rpm[motor - 1])
-        )
+            for motor, (rpm, hover_rpm) in enumerate(zip(status.rpm, baseline.rpm, strict=True), 1)
+            if abs(rpm) <= RPM_OFF_FRACTION * abs(hover_rpm)
+        }
+        observed.update(stopped)
         offboard_lost |= control.telemetry.flight_mode() != FlightMode.OFFBOARD
         if not offboard_lost:
             thrust = recover(control, target, len(expected), args.recovery, hover_thrust)
@@ -412,7 +457,7 @@ def measure(
                 peak_thrust = thrust if peak_thrust is None else max(peak_thrust, thrust)
         if (
             not offboard_lost
-            and expected <= observed
+            and expected <= stopped
             and height >= SETTLE_CLEARANCE_M
             and stable_hover(control, current_tilt)
         ):
@@ -427,9 +472,12 @@ def measure(
         settled = settled_since is not None and now - settled_since >= args.settle_for
         if pending is not None:
             if settled and now - last_injection >= args.interval:
+                _, before = sample(sim, aircraft.instance_id)
                 inject(args, control, case, pending)
-                last_injection = now
-                command_times.append(now - start)
+                _, after = sample(sim, aircraft.instance_id)
+                last_injection = before.step_count / before.target_frequency_hz
+                command_times.append(last_injection - start)
+                command_steps.append((before.step_count, after.step_count))
                 applied.extend(pending)
                 expected.update(pending)
                 pending = next(injections, None)
@@ -447,9 +495,7 @@ def measure(
                 raise RuntimeError(f"PX4 accepted {case}, but RPM did not confirm motors {sorted(expected - observed)}")
             outcome = "airborne"
             break
-        time.sleep(POLL_S)
-    else:
-        raise TimeoutError(f"Simulation clock did not finish {case}")
+        time.sleep(SAMPLE_PERIOD_S / status.time_scale)
     elapsed = now - start
     stabilized = (
         outcome == "airborne"
@@ -463,6 +509,7 @@ def measure(
         case.motors,
         tuple(applied),
         tuple(command_times),
+        tuple(command_steps),
         tuple(sorted(observed)),
         expected <= observed,
         outcome,
@@ -482,7 +529,8 @@ def measure(
 
 def run(args: argparse.Namespace, plan: list[Case]) -> None:
     """Reset PteroSim and PX4 between flights, and write each result as it finishes."""
-    from pterosim import PteroSim  # noqa: PLC0415 - --list works without the simulator SDK
+    # Keep --list usable without the simulator SDK.
+    from pterosim import PteroSim
 
     # An exited daemon can leave its Unix socket file behind. Check for a live listener.
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
@@ -514,6 +562,7 @@ def run(args: argparse.Namespace, plan: list[Case]) -> None:
                 if not math.isclose(sim.status().time_scale, args.speed, rel_tol=1e-5):
                     raise RuntimeError("PteroSim did not apply the requested speed (time scale requires Pro)")
                 results = []
+                check_mask = any(case.mode == "simultaneous" and len(case.motors) > 1 for case in plan)
                 for index, case in enumerate(plan, 1):
                     log = log_dir / f"{index:04d}-{case.mode}.log"
                     print(f"[{index}/{len(plan)}] {case.mode} {case.motors}", flush=True)
@@ -523,7 +572,15 @@ def run(args: argparse.Namespace, plan: list[Case]) -> None:
                             sitl(args, Path(temp), airframe_id, log) as process,
                             mavsdk_flight(args.instance) as control,
                         ):
-                            result = measure(sim, args, case, aircraft, process, control, args.hover_thrust)
+                            if check_mask:
+                                help_text = px4_command(args, args.instance, "failure", "help")
+                                if "instance bitmask" not in help_text:
+                                    raise RuntimeError("Simultaneous failures need PX4 failure's atomic -m mask")
+                                check_mask = False
+                            hover_thrust = float(control.param.get_param_float("MPC_THR_HOVER"))
+                            if not 0 < hover_thrust <= 1:
+                                raise ValueError(f"Invalid PX4 MPC_THR_HOVER: {hover_thrust}")
+                            result = measure(sim, args, case, aircraft, process, control, hover_thrust)
                     except Exception as error:
                         raise RuntimeError(f"{case} failed ({log}): {error}") from error
                     finally:
@@ -567,9 +624,13 @@ def main() -> None:
         default="altitude",
         help="Hold position throughout, or prioritize level attitude and thrust after four motor losses",
     )
-    parser.add_argument("--hover-thrust", type=float, default=0.61, help="Normalized thrust to hover on all six motors")
-    parser.add_argument("--mode", choices=("both", "simultaneous", "sequential", "detected"), default="both")
-    parser.add_argument("--min-failed", type=int, choices=FAILURE_COUNTS, default=2)
+    parser.add_argument(
+        "--mode",
+        choices=("both", "simultaneous", "sequential", "detected"),
+        default="both",
+        help="both sweeps exact cuts; detected tests the allocator response to one announced failure",
+    )
+    parser.add_argument("--min-failed", type=int, choices=FAILURE_COUNTS, default=1)
     parser.add_argument("--max-failed", type=int, choices=FAILURE_COUNTS, default=max(FAILURE_COUNTS))
     parser.add_argument("--limit", type=int, help="Stop after this many cases, for a smoke run")
     parser.add_argument("--top", type=int, default=3, help="Number of worst cases printed per mode and failure count")
@@ -581,7 +642,6 @@ def main() -> None:
         or args.top < 1
         or (args.limit is not None and args.limit < 1)
         or args.instance < 0
-        or not (0 < args.hover_thrust <= 1)
         or not (1 <= args.speed <= MAX_SPEED)
         or any(
             not math.isfinite(value) or value <= 0
@@ -604,6 +664,10 @@ def main() -> None:
     for name in ("px4", "px4-failure"):
         if not os.access(args.px4_build / "bin" / name, os.X_OK):
             parser.error(f"Missing executable {name} in {args.px4_build / 'bin'}")
+    try:
+        check_motor_failure_support(args.px4_build)
+    except ValueError as error:
+        parser.error(str(error))
     run(args, plan)
 
 
