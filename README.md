@@ -2,7 +2,7 @@
 
 This repository holds **Python scripts, examples, and automation** for PteroSim: RL loops, tooling, and utilities that use the **gRPC Python SDK** (`pterosim`).
 
-Get the simulator from **[PteroSim v0.1.0 open beta (GitHub Release)](https://github.com/PteroLabsAI/PteroSim-UAV-Simulator/releases/tag/v0.1.0)** — download the build for your OS and read the release notes there.
+Get the simulator from its **[latest release](https://github.com/PteroLabsAI/PteroSim-UAV-Simulator/releases/latest)**: download the build for your OS and read the release notes there.
 
 ---
 
@@ -73,7 +73,7 @@ The Python package ships **inside the unpacked simulator archive**:
 **Windows — PowerShell**
 
 ```powershell
-cd your\path\to\Pterosim\Plugins\PteroSimScripting\SDK\python
+cd your\path\to\release\PteroSim\Plugins\PteroSimScripting\SDK\python
 python -m pip install -U pip
 python -m pip install -e .
 ```
@@ -81,7 +81,7 @@ python -m pip install -e .
 **Linux / macOS — bash**
 
 ```bash
-cd your/path/to/Pterosim/Plugins/PteroSimScripting/SDK/python
+cd your/path/to/release/PteroSim/Plugins/PteroSimScripting/SDK/python
 python3 -m pip install -U pip
 python3 -m pip install -e .
 python -m pip install numpy
@@ -89,12 +89,10 @@ python -m pip install numpy
 
 ## Get and run PteroSim
 
-1. Open **[PteroSim](https://github.com/PteroLabsAI/PteroSim-UAV-Simulator/releases/tag/v0.1.0)**.
+1. Open the **[latest PteroSim release](https://github.com/PteroLabsAI/PteroSim-UAV-Simulator/releases/latest)**.
 2. Download the asset for your OS and unpack it.
 3. **Windows:** from the unpacked folder, run `PteroSim.exe`. **Linux:** run `PteroSim.sh`.
-4. Start a play session in the shipped build so the simulator is running.
-
-You need a **running sim** so the gRPC server in `PteroSimScripting` is listening.
+4. Leave it open: the scripts connect to the running simulator.
 
 ---
 
@@ -109,7 +107,13 @@ sim = PteroSim("localhost:10010")
 
 ```
 
-Remote machine: use `"192.168.1.10:10010"` (host running the simulator) instead of `localhost`, and allow TCP on that port through the firewall.
+The port is open only to the computer the simulator runs on. From another computer, forward it over SSH and connect to `localhost` as above:
+
+```bash
+ssh -L 10010:127.0.0.1:10010 user@simulator-host
+```
+
+The [Python guide](https://pterosimdocs.readthedocs.io/en/latest/python_guide.html) and the [API reference](https://pterosimdocs.readthedocs.io/en/latest/python_api.html) say what a script can do.
 
 ---
 
